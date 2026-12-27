@@ -1,0 +1,223 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src 'self'; connect-src https://tiles.maps.eox.at https://cdn.jsdelivr.net; media-src blob:; img-src blob: data:">
+<title>Travel Reel</title><style>
+body{margin:0 auto;max-width:460px;padding:20px;background:linear-gradient(#0e1a33,#070b16) fixed;color:#eef;font:16px sans-serif;text-align:center}
+h1{margin:12px 0 4px}label,a{display:block;margin:18px 0;padding:16px;border-radius:999px;background:linear-gradient(90deg,#ff1f6b,#a43dff);color:#fff;font-weight:700;text-decoration:none}
+input{display:none}canvas,video{width:100%;border-radius:16px}[hidden]{display:none!important}</style></head><body>
+<h1>Travel Reel</h1><p>Choose your Timeline file. The video is made for you, on this phone.</p>
+<label>Choose Timeline.json<input type="file" id="tl" accept=".json,application/json"></label>
+<p id="note"></p><p id="sum"></p>
+<a id="dl" hidden>Download video</a>
+<video id="v" controls playsinline loop hidden></video>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>
+const $=id=>document.getElementById(id),g=$('c').getContext('2d'),W=1080,H=1920,SECONDS=33,FPS=30,FRAMES=SECONDS*FPS;
+let moves=[],trips=[],districts=[],secretPlaces=[],labelled=[],dataRange=[0,0],yearShown=0,monthly=false,playing=false;
+const rad=Math.PI/180;
+function km(a,b){const s=Math.sin((b[0]-a[0])*rad/2)**2+Math.cos(a[0]*rad)*Math.cos(b[0]*rad)*Math.sin((b[1]-a[1])*rad/2)**2;return 12742*Math.asin(Math.min(1,Math.sqrt(s)))}
+function ll(v){if(v&&v.latLng!==undefined)v=v.latLng;if(typeof v!=='string')return null;const m=v.match(/-?\d+(\.\d+)?/g);return m&&m.length>1?[+m[0],+m[1]]:null}
+function parse(j){
+ const out=[],add=(p,t)=>{t=new Date(t).getTime();if(p&&isFinite(t)&&Math.abs(p[0])<=90&&Math.abs(p[1])<=180)out.push([p[0],p[1],t])};
+ for(const s of (Array.isArray(j)?j:j.semanticSegments||[])){
+  for(const q of s.timelinePath||[])add(ll(q.point),q.time||new Date(s.startTime).getTime()+60000*(q.durationMinutesOffsetFromStartTime||0));
+  if(s.visit){const p=ll(s.visit.topCandidate&&s.visit.topCandidate.placeLocation);add(p,s.startTime);add(p,s.endTime)}
+  if(s.activity){add(ll(s.activity.start),s.startTime);add(ll(s.activity.end),s.endTime)}
+ }
+ moves=[];for(const s of (Array.isArray(j)?j:j.semanticSegments||[]))if(s.activity){const a=ll(s.activity.start),b=ll(s.activity.end),t0=Date.parse(s.startTime),t1=Date.parse(s.endTime);if(a&&b&&t1>=t0)moves.push({a,b,t0,t1,m:+s.activity.distanceMeters||0})}
+ for(const l of j.locations||[])add([l.latitudeE7/1e7,l.longitudeE7/1e7],l.timestamp||+l.timestampMs);
+ return out.sort((a,b)=>a[2]-b[2]);
+}
+// Most-stayed places (about 1 km cells), weighted by time: home first, then work
+function places(p){const c={};for(let i=1;i<p.length;i++){const a=p[i-1];if(km(a,p[i])>1)continue;const k=a[0].toFixed(2)+','+a[1].toFixed(2);c[k]=(c[k]||0)+Math.min(p[i][2]-a[2],864e5)}
+ return Object.entries(c).sort((a,b)=>b[1]-a[1]).map(e=>e[0].split(',').map(Number))}
+const total=()=>trips.reduce((s,t)=>s+t.d,0);
+const mx=p=>p[1]*rad,my=p=>Math.log(Math.tan(Math.PI/4+Math.max(-85,Math.min(85,p[0]))*rad/2));
+function box(a){let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9;for(const p of a){const x=mx(p),y=my(p);x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y)}
+ return{x:(x0+x1)/2,y:(y0+y1)/2,s:Math.min(W*.75/Math.max(x1-x0,.01),H*.55/Math.max(y1-y0,.01))}}
+const mix=(a,b,k)=>({x:a.x+(b.x-a.x)*k,y:a.y+(b.y-a.y)*k,s:a.s*Math.pow(b.s/a.s,k)});
+// The map is drawn once per camera position and reused, which keeps recording smooth
+// ---- Satellite tiles: fetched when needed, kept on the phone for offline reuse ----
+const TILE='https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/',tiles=new Map();let waiting=[],tileFail=false;
+function tile(z,x,y){const k=z+'/'+y+'/'+x;let t=tiles.get(k);
+ if(!t){t={img:null};tiles.set(k,t);if(tiles.size>260)tiles.delete(tiles.keys().next().value);
+  t.p=(async()=>{try{const u=TILE+k+'.jpg',c=window.caches&&await caches.open('tiles');let r=c&&await c.match(u);
+    if(!r){r=await fetch(u,{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;if(c)c.put(u,r.clone()).catch(()=>{})}
+    t.img=await createImageBitmap(await r.blob());if(!playing)requestRedraw()}catch(e){if(!tileFail){tileFail=true;$('note').textContent='Some satellite pictures did not load. Check your internet.'}}t.done=true})()}
+ if(!t.done)waiting.push(t.p);return t.img}
+let queued=0;function requestRedraw(){if(!queued)queued=requestAnimationFrame(()=>{queued=0;if(trips.length&&!playing)draw(1)})}
+function satellite(cam){
+ g.fillStyle='#10243f';g.fillRect(0,0,W,H);
+ const z=Math.max(3,Math.min(14,Math.round(Math.log2(2*Math.PI*cam.s/384)))),n=2**z,size=2*Math.PI/n;
+ const tx=x=>Math.floor((x+Math.PI)/size),ty=y=>Math.floor((Math.PI-y)/size);
+ for(let x=Math.max(0,tx(cam.x-W/2/cam.s));x<=Math.min(n-1,tx(cam.x+W/2/cam.s));x++)for(let y=Math.max(0,ty(cam.y+H/2/cam.s));y<=Math.min(n-1,ty(cam.y-H/2/cam.s));y++){
+  const px=W/2+(x*size-Math.PI-cam.x)*cam.s,py=H/2-(Math.PI-y*size-cam.y)*cam.s,d=size*cam.s;
+  const img=tile(z,x,y);if(img){g.drawImage(img,px,py,d+1,d+1);continue}
+  for(let up=1;up<=4&&z-up>=0;up++){const q=tiles.get((z-up)+'/'+(y>>up)+'/'+(x>>up));if(q&&q.img){const s=q.img.width/2**up;g.drawImage(q.img,(x%2**up)*s,(y%2**up)*s,s,s,px,py,d+1,d+1);break}}}}
+// ---- Names from the district map. Home and work districts are never named ----
+function district(p){const x=mx(p),y=my(p);for(const d of districts){const b=d.box;if(x<b[0]||y<b[1]||x>b[2]||y>b[3])continue;let inside=false;const r=d.r;
+  for(let i=0,j=r.length-1;i<r.length;j=i++)if((r[i][1]>y)!==(r[j][1]>y)&&x<(r[j][0]-r[i][0])*(y-r[i][1])/(r[j][1]-r[i][1])+r[i][0])inside=!inside;
+  if(inside)return d.name}return null}
+function describe(t){if(t.info&&t.info.n===districts.length)return t.info;
+ const secret=new Set(secretPlaces.map(district)),seen=new Map(),step=Math.max(1,Math.floor(t.line.length/60));
+ for(let i=0;i<t.line.length;i+=step){const name=district(t.line[i]);if(name&&!secret.has(name)&&!seen.has(name))seen.set(name,{name,p:t.line[i],i})}
+ const all=[...seen.values()],far=all.slice().sort((a,b)=>km(secretPlaces[0],b.p)-km(secretPlaces[0],a.p));
+ const labels=all.filter((_,i)=>i%Math.max(1,Math.ceil(all.length/8))===0);
+ return t.info={n:districts.length,labels,title:far.slice(0,2).map(a=>a.name).join(' & ')}}
+// ---- Drawing ----
+const PALETTE=['#ff1f6b','#f7f43a','#3dff6a','#22d8f5','#f4e9ff','#ff7ab0','#ff8a2a','#4ee68a','#a99bff','#2f8bff','#ffb45e','#ff19d4','#7fffd4','#a43dff'];
+const colour=i=>PALETTE[i%PALETTE.length],FONT='"Avenir Next",Nunito,Roboto,sans-serif';
+const ease=k=>k<=0?0:k>=1?1:k*k*(3-2*k),num=v=>Math.round(v).toLocaleString('en-IN');
+const day=t=>new Date(t).toLocaleDateString('en-GB',{day:'numeric',month:'short'}).toUpperCase();
+function fit(line,fallback){if(!line.length)return fallback;const c=box(line);return{x:c.x,y:c.y,s:Math.min(c.s,120000)}}
+function text(str,x,y,size,col,opt={}){g.font=(opt.w||800)+' '+size+'px '+FONT;if(opt.max){const w=g.measureText(str).width;if(w>opt.max)g.font=(opt.w||800)+' '+Math.floor(size*opt.max/w)+'px '+FONT}
+ g.textAlign=opt.align||'center';g.shadowColor='rgba(0,0,0,.7)';g.shadowBlur=14;g.fillStyle=col;g.fillText(str,x,y);g.shadowBlur=0}
+function shade(){for(const [y0,y1] of [[0,520],[H,H-720]]){const q=g.createLinearGradient(0,y0,0,y1);q.addColorStop(0,'rgba(3,8,18,.88)');q.addColorStop(1,'rgba(3,8,18,0)');g.fillStyle=q;g.fillRect(0,Math.min(y0,y1),W,Math.abs(y1-y0))}}
+function route(t,m,col,X,Y,strong){if(m<1)return;g.beginPath();
+ for(let q=0;q<m;q++){const p=t.line[q],gap=p[3]||(q&&km(t.line[q-1],p)>300&&p[2]-t.line[q-1][2]<36e5);g[q&&!gap?'lineTo':'moveTo'](X(p),Y(p))}
+ g.strokeStyle=col;g.lineJoin=g.lineCap='round';
+ if(strong){g.globalAlpha=.18;g.lineWidth=30;g.stroke();g.globalAlpha=.4;g.lineWidth=17;g.stroke();g.globalAlpha=1;g.lineWidth=8;g.stroke()}
+ else{g.globalAlpha=.65;g.lineWidth=4;g.stroke();g.globalAlpha=1}}
+function pins(labels,upto,X,Y,used){for(const l of labels){if(l.i>upto)continue;const x=X(l.p),y=Y(l.p);if(x<30||x>W-30||y<430||y>1400)continue;
+  g.font='700 30px '+FONT;const w=g.measureText(l.name).width+24,left=x+18+w>W;const b=[left?x-18-w:x+18,y-50,left?x-18:x+18+w,y-6];
+  if(used.some(u=>b[0]<u[2]&&b[2]>u[0]&&b[1]<u[3]&&b[3]>u[1]))continue;used.push(b);
+  g.fillStyle='rgba(5,10,20,.7)';g.beginPath();g.roundRect?g.roundRect(b[0],b[1],w,44,10):g.rect(b[0],b[1],w,44);g.fill();
+  g.fillStyle='#fff';g.textAlign='left';g.fillText(l.name,b[0]+12,b[1]+32);g.beginPath();g.arc(x,y,9,0,7);g.fill()}}
+function credit(){text('Imagery: Sentinel-2 cloudless by EOX (modified Copernicus Sentinel data 2016)',W/2,H-54,22,'#c3cbe0',{w:500,max:W-40});if(districts.length)text('Place names: india-maps-data',W/2,H-24,22,'#c3cbe0',{w:500})}
+function draw(f){
+ waiting=[];
+ if(!trips.length)return;
+ const n=trips.length,every=fit(trips.flatMap(t=>t.line),{x:1.38,y:.36,s:1500});
+ const INTRO=.08,END=.85,u=Math.max(0,Math.min(1,(f-INTRO)/(END-INTRO)))*n,i=Math.min(n-1,Math.floor(u)),k=f>=END?1:u-i;
+ const t=trips[i],view=j=>fit(trips[j].line,every),upto=Math.ceil(ease(k/.92)*t.line.length),head=upto?t.line[upto-1]:null;
+ let cam;
+ const near=j=>{const c=view(j),p=trips[j].line[0];return p?{x:mx(p),y:my(p),s:c.s*2}:c};
+ if(f<INTRO)cam=mix({x:every.x,y:every.y,s:every.s*.45},near(0),ease((f/INTRO-.5)*2));
+ else if(f>=END){const out={x:every.x,y:every.y-90/every.s,s:every.s*.85};cam=mix(view(n-1),out,ease((f-END)/.05))}
+ else{const c=view(i);cam=c;
+  // follow the moving point closely, then pull back to show the whole trip
+  if(head&&n<=60){const close={x:mx(head),y:my(head),s:c.s*1.9};cam=mix(close,c,ease((k-.45)/.45));if(k<.18)cam=mix(i?view(i-1):near(0),cam,ease(k/.18))}
+  if(n>60)cam=every}
+ const X=p=>W/2+(mx(p)-cam.x)*cam.s,Y=p=>H/2-(my(p)-cam.y)*cam.s;
+ satellite(cam);shade();
+ let done=0;trips.forEach((q,j)=>{if(f>=END){route(q,q.line.length,colour(j),X,Y,n<=14);done+=q.d}else if(j<i){route(q,q.line.length,colour(j),X,Y,false);done+=q.d}});
+ const year=String(yearShown),range=day(dataRange[0])+' – '+day(dataRange[1]);
+ const titleOf=j=>describe(trips[j]).title||(trips[j].month||'Trip '+(j+1));
+ if(f<INTRO){const a=1-ease((f/INTRO-.7)/.3);g.globalAlpha=a;text(year,W/2,900,330,'#fff');text('BY ROAD',W/2,1010,62,'#fff',{w:700});text(range,W/2,1090,40,'#dbe4ff',{w:600});g.globalAlpha=1;credit();return}
+ if(f<END){done+=t.d*ease(k/.92);route(t,upto,colour(i),X,Y,true);
+  const used=[];pins(describe(t).labels,upto,X,Y,used);
+  if(head){const pulse=(f*SECONDS*1.4)%1;g.fillStyle=g.strokeStyle=colour(i);g.lineWidth=4;g.globalAlpha=1-pulse;g.beginPath();g.arc(X(head),Y(head),18+pulse*50,0,7);g.stroke();g.globalAlpha=.35;g.beginPath();g.arc(X(head),Y(head),32,0,7);g.fill();g.globalAlpha=1;g.fillStyle='#fff';g.beginPath();g.arc(X(head),Y(head),12,0,7);g.fill()}
+  const tag='●  '+(monthly?'CHAPTER ':'TRIP ')+(i+1)+'  ·  '+(t.month?t.month.slice(0,3).toUpperCase():day(t.t));
+  text(tag,W/2,190,36,colour(i),{w:700});text(titleOf(i),W/2,285,76,'#fff',{max:W-90});
+  g.font='800 175px '+FONT;const big=num(done),w=g.measureText(big).width;text(big,W/2-45,1585,175,'#fff');text('KM',W/2-45+w/2+20,1585,56,'#fff',{align:'left'});
+  text('+ '+num(t.d*ease(k/.92))+' km this trip',W/2,1650,38,colour(i),{w:700});
+  // progress bar: one segment per trip, sized by distance
+  const gap=n>40?1:8,width=W-160-gap*(n-1),sum=total()||1;let x=80;
+  trips.forEach((q,j)=>{const len=Math.max(1,width*q.d/sum);g.fillStyle='rgba(255,255,255,.22)';g.fillRect(x,1715,len,9);const part=j<i?1:j===i?ease(k/.92):0;g.fillStyle=colour(j);g.fillRect(x,1715,len*part,9);x+=len+gap});
+ }else{const a=ease((f-END)/.05);g.globalAlpha=a;
+  const seen=[];trips.forEach(q=>{const d=describe(q),l=d.labels.find(l=>d.title.startsWith(l.name));if(l)pins([l],Infinity,X,Y,seen)});
+  text(year+'  BY ROAD',W/2,150,44,'#fff',{w:700});g.font='800 170px '+FONT;const big=num(total()),w=g.measureText(big).width;text(big,W/2-45,330,170,'#fff');text('KM',W/2-45+w/2+20,330,56,'#fff',{align:'left'});
+  text(n+(monthly?' months':' trips')+'  ·  '+range,W/2,405,36,'#dbe4ff',{w:600});
+  let list=trips.map((q,j)=>({q,j}));if(n>14)list=list.sort((a,b)=>b.q.d-a.q.d).slice(0,14).sort((a,b)=>a.j-b.j);
+  const rows=Math.ceil(list.length/2),top=1800-rows*68;
+  list.forEach((e,m)=>{const x=m<rows?60:570,y=top+(m%rows)*68;g.fillStyle=colour(e.j);g.fillRect(x,y-26,8,54);
+   text(titleOf(e.j),x+22,y,28,'#fff',{align:'left',w:700,max:300});text(day(e.q.t),x+22,y+28,22,'#aab4cc',{align:'left',w:600});text(num(e.q.d)+' km',x+450,y,28,'#fff',{align:'right'})});
+  g.globalAlpha=1}
+ credit()}
+function loadDistricts(j){districts=[];for(const f of j.features||[]){const q=f.geometry,name=f.properties&&f.properties.district;if(!q||!name)continue;
+ for(const poly of q.type==='Polygon'?[q.coordinates]:q.coordinates){const r=poly[0].map(c=>[mx([c[1],c[0]]),my([c[1],c[0]])]),xs=r.map(p=>p[0]),ys=r.map(p=>p[1]);districts.push({name,r,box:[Math.min(...xs),Math.min(...ys),Math.max(...xs),Math.max(...ys)]})}}}
+const namesReady=(async()=>{const url='https://cdn.jsdelivr.net/gh/udit-001/india-maps-data@2884453/geojson/india.geojson';
+ try{const c=window.caches&&await caches.open('reel');let r=c&&await c.match(url);if(!r){r=await fetch(url,{signal:AbortSignal.timeout(20000)});if(!r.ok)return;if(c)await c.put(url,r.clone())}loadDistricts(await r.json())}catch(e){}})();
+// ---- Everything is automatic from here ----
+function analyse(all){
+ if(!all.length)throw new Error('No location points found in this file.');
+ const year=new Date(all[all.length-1][2]).getFullYear(),pts=all.filter(p=>new Date(p[2]).getFullYear()===year);
+ const top=places(pts);if(!top.length)throw new Error('Not enough data in '+year+'.');
+ const home=top[0],work=top.find(q=>km(q,home)>1);secretPlaces=[home,work,...labelled].filter(Boolean);dataRange=[pts[0][2],pts[pts.length-1][2]];
+ // Home, work and anything Google has labelled as such are hidden. Circles are shifted so the gap does not point at the real spot
+ const R=5,zones=secretPlaces.map(z=>[z[0]+(Math.random()-.5)*R/111,z[1]+(Math.random()-.5)*R/111]),hidden=p=>zones.some(z=>km(p,z)<R);
+ // Remove hidden points and break the line there, so nothing is drawn across a hidden area
+ const clip=a=>{const o=[];let br=false,prev=null;
+  // Point where a segment crosses the edge of a hidden circle, so the visible part is still drawn
+  const edge=(h,v)=>{for(let n=0;n<20;n++){const m=[(h[0]+v[0])/2,(h[1]+v[1])/2,(h[2]+v[2])/2];if(hidden(m))h=m;else v=m}return v};
+  for(const p of a){
+   if(hidden(p)){if(prev&&!hidden(prev)){const e=edge(p,prev);o.push([e[0],e[1],e[2],false])}br=true}
+   else{if(prev&&hidden(prev)){const e=edge(prev,p);o.push([e[0],e[1],e[2],true]);br=false}o.push([p[0],p[1],p[2],br]);br=false}
+   prev=p}
+  return o};
+ // Trips: every outing more than 50 km from home
+ let list=[],cur=null,prev=null;const end=()=>{if(cur&&cur.d>1){cur.line=clip(cur.all);if(cur.line.length>1)list.push(cur)}cur=null};
+ for(const p of pts){
+  if(prev){const h=(p[2]-prev[2])/36e5,d=km(prev,p);if(d>5&&d/Math.max(h,.02)>1100)continue}
+  if(km(p,home)>50&&!cur)cur={all:prev?[prev]:[],d:0,t:p[2]};
+  if(cur){const l=cur.all[cur.all.length-1];if(l)cur.d+=km(l,p);cur.all.push(p);if(km(p,home)<=50)end()}
+  prev=p}
+ end();monthly=false;
+ // Very few long trips: show the year month by month instead, using every journey
+ if(list.length<3){const months=new Map();let i=0;
+  for(const m of moves.slice().sort((x,y)=>x.t0-y.t0)){if(new Date(m.t0).getFullYear()!==year)continue;
+   while(i<pts.length&&pts[i][2]<m.t0)i++;
+   const path=[[...m.a,m.t0]];for(let q=i;q<pts.length&&pts[q][2]<=m.t1;q++)path.push(pts[q]);path.push([...m.b,m.t1]);
+   let d=m.m/1000;if(!d)for(let q=1;q<path.length;q++)d+=km(path[q-1],path[q]);
+   const name=new Date(m.t0).toLocaleDateString('en-GB',{month:'long'});let c=months.get(name);if(!c)months.set(name,c={t:m.t0,d:0,line:[],month:name});
+   c.d+=d;clip(path).forEach((p,q)=>c.line.push(q?p:[p[0],p[1],p[2],true]))}
+  const byMonth=[...months.values()].filter(c=>c.line.length>1);if(byMonth.length>list.length){list=byMonth;monthly=true}}
+ if(!list.length)throw new Error('No travel to show for '+year+' outside the hidden areas.');
+ trips=list;yearShown=year}
+async function encoderConfig(){if(!window.VideoEncoder)return null;
+ for(const [codec,width,height] of [['avc1.420028',1080,1920],['avc1.4d0028',1080,1920],['avc1.640028',1080,1920],['avc1.42001f',720,1280]]){
+  const c={codec,width,height,bitrate:8e6,framerate:FPS,avc:{format:'avc'}};
+  try{if((await VideoEncoder.isConfigSupported(c)).supported)return c}catch(e){}}
+ return null}
+async function encode(cfg){
+ const small=Object.assign(document.createElement('canvas'),{width:cfg.width,height:cfg.height}),sg=small.getContext('2d'),chunks=[];let avcC=null,err=null;
+ const enc=new VideoEncoder({output:(ch,meta)=>{const d=meta&&meta.decoderConfig&&meta.decoderConfig.description;if(d)avcC=new Uint8Array(d.slice?d.slice(0):d.buffer);
+   const u=new Uint8Array(ch.byteLength);ch.copyTo(u);chunks.push({u,key:ch.type==='key'})},error:e=>err=e});
+ enc.configure(cfg);
+ for(let i=0;i<FRAMES&&!err;i++){
+  draw(i/(FRAMES-1));if(waiting.length){await Promise.all(waiting);draw(i/(FRAMES-1))}sg.drawImage($('c'),0,0,cfg.width,cfg.height);
+  const fr=new VideoFrame(small,{timestamp:Math.round(i*1e6/FPS),duration:Math.round(1e6/FPS)});enc.encode(fr,{keyFrame:i%60===0});fr.close();
+  while(enc.encodeQueueSize>4&&!err)await new Promise(r=>setTimeout(r,5));
+  if(i%15===0){$('note').textContent='Making your video '+Math.round(i/FRAMES*100)+'%';await new Promise(r=>setTimeout(r))}}
+ if(err)throw err;await enc.flush();enc.close();
+ if(!avcC||chunks.length!==FRAMES)throw new Error('encoder gave '+chunks.length+' frames');
+ return mp4(chunks,avcC,cfg.width,cfg.height)}
+// Minimal MP4 writer: one H.264 video track, index at the end
+function mp4(chunks,avcC,w,h){
+ const u32=(...v)=>{const a=new Uint8Array(v.length*4),d=new DataView(a.buffer);v.forEach((x,i)=>d.setUint32(i*4,x));return a};
+ const u16=(...v)=>new Uint8Array(v.flatMap(x=>[x>>8&255,x&255])),str=t=>new TextEncoder().encode(t);
+ const cat=p=>{const o=new Uint8Array(p.reduce((n,x)=>n+x.length,0));let i=0;for(const x of p){o.set(x,i);i+=x.length}return o};
+ const box=(t,...p)=>{const b=cat(p);return cat([u32(b.length+8),str(t),b])};
+ const n=chunks.length,dur=n*1000,scale=FPS*1000,size=chunks.reduce((a,c)=>a+c.u.length,0),ms=Math.round(n/FPS*1000);
+ const matrix=u32(65536,0,0,0,65536,0,0,0,1073741824);
+ const ftyp=box('ftyp',str('isom'),u32(512),str('isomiso2avc1mp41'));
+ const avc1=box('avc1',u32(0),u16(0,1),u32(0,0,0,0),u16(w,h),u32(4718592,4718592,0),u16(1),new Uint8Array(32),u16(24,65535),box('avcC',avcC));
+ const keys=chunks.flatMap((c,i)=>c.key?[i+1]:[]);
+ const stbl=box('stbl',box('stsd',u32(0,1),avc1),box('stts',u32(0,1,n,1000)),box('stss',u32(0,keys.length,...keys)),
+  box('stsc',u32(0,1,1,n,1)),box('stsz',u32(0,0,n,...chunks.map(c=>c.u.length))),box('stco',u32(0,1,ftyp.length+8)));
+ const minf=box('minf',box('vmhd',u32(1,0,0)),box('dinf',box('dref',u32(0,1),box('url ',u32(1)))),stbl);
+ const mdia=box('mdia',box('mdhd',u32(0,0,0,scale,dur),u16(21956,0)),box('hdlr',u32(0,0),str('vide'),u32(0,0,0),str('Video\0')),minf);
+ const tkhd=box('tkhd',u32(3,0,0,1,0,ms,0,0),u16(0,0,0,0),matrix,u32(w*65536,h*65536));
+ const mvhd=box('mvhd',u32(0,0,0,1000,ms,65536),u16(256,0),u32(0,0),matrix,u32(0,0,0,0,0,0,2));
+ return new Blob([ftyp,u32(size+8),str('mdat'),...chunks.map(c=>c.u),box('moov',mvhd,box('trak',tkhd,mdia))],{type:'video/mp4'})}
+function done(blob,ext){const name='travel-reel-'+yearShown+'.'+ext,url=URL.createObjectURL(blob);
+ $('v').src=url;$('v').hidden=false;$('c').hidden=true;$('dl').href=url;$('dl').download=name;$('dl').hidden=false;$('note').textContent='Your video is ready. Watch it fully before you post it.';
+ if(window.Android){const fr=new FileReader();fr.onload=()=>{const d=fr.result.split(',').pop();if(Android.begin(name,blob.type)){for(let i=0;i<d.length;i+=524288)Android.chunk(d.slice(i,i+524288));Android.end();$('note').textContent='Saved to Downloads: '+name}};fr.readAsDataURL(blob)}else $('dl').click()}
+function record(){return new Promise((ok,no)=>{
+ const type=['video/mp4;codecs=avc1','video/mp4','video/webm;codecs=vp9','video/webm'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t));
+ if(!type)return no(new Error('This browser cannot make videos. Try Chrome.'));
+ $('note').textContent='Recording, keep this screen open...';draw(0);const chunks=[],r=new MediaRecorder($('c').captureStream(30),{mimeType:type,videoBitsPerSecond:8e6});
+ r.ondataavailable=e=>chunks.push(e.data);r.onstop=()=>ok([new Blob(chunks,{type:type.split(';')[0]}),type.includes('mp4')?'mp4':'webm']);r.start();
+ const t0=performance.now();(function step(now){const f=Math.min(1,Math.max(0,(now-t0)/(SECONDS*1000)));draw(f);if(f<1)requestAnimationFrame(step);else setTimeout(()=>r.stop(),300)})(t0)})}
+async function make(){
+ playing=true;const cfg=await encoderConfig();
+ if(cfg)try{return done(await encode(cfg),'mp4')}catch(e){console.warn(e)}
+ done(...await record())}
+$('tl').onchange=async e=>{const file=e.target.files[0];if(!file)return;$('tl').disabled=true;$('dl').hidden=$('v').hidden=true;$('c').hidden=false;tileFail=false;
+ try{$('note').textContent='Reading your timeline...';let j;try{j=JSON.parse(await file.text())}catch(x){throw new Error('That is not a Timeline .json file.')}
+  const all=parse(j);labelled=((j.userLocationProfile||{}).frequentPlaces||[]).filter(p=>/HOME|WORK/.test(p.label||'')).map(p=>ll(p.placeLocation)).filter(Boolean);
+  $('note').textContent='Loading maps...';await namesReady;trips=[];analyse(all);
+  $('sum').textContent=trips.length+(monthly?' months':' trips')+', '+Math.round(total()).toLocaleString('en-IN')+' km, '+day(dataRange[0])+' to '+day(dataRange[1])+' '+yearShown;
+  await make()}catch(x){$('note').textContent=x.message||'Something went wrong.'}
+ playing=false;$('tl').disabled=false;e.target.value=''};
+if(location.protocol==='https:'||location.hostname==='localhost')navigator.serviceWorker&&navigator.serviceWorker.register('sw.js');
+</script></body></html>

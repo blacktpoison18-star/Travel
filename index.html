@@ -1,0 +1,100 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src file:; media-src blob:; img-src blob: data:">
+<title>Travel Reel</title><style>
+body{margin:0;background:#0b1020;color:#eee;font:15px sans-serif;padding:16px;max-width:460px;margin:auto}
+label{display:block;margin:10px 0}button{width:100%;padding:12px;margin:5px 0;font-size:16px;border:0;border-radius:8px;background:#3b82f6;color:#fff}
+button:disabled{opacity:.4}canvas{width:100%;border-radius:12px;background:#0b1020}input[type=number],input[type=text]{width:70px}#msg{white-space:pre-line}</style></head><body>
+<h2>Travel Reel (offline)</h2><p>Your file stays on this phone.</p>
+<label>1. Timeline.json <input type="file" id="tl" accept=".json,application/json"></label>
+<label>2. Map file, optional (.geojson) <input type="file" id="mapf"></label>
+<label>Year <input type="number" id="year" value="2026"></label>
+<label>Hide radius around home and work, km <input type="number" id="hide" value="5" min="2"></label>
+<div id="msg"></div>
+<button id="play" disabled>Preview</button><button id="rec" disabled>Make video (28 s)</button>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>
+const $=id=>document.getElementById(id),g=$('c').getContext('2d'),W=1080,H=1920,DUR=28000;
+let raw=null,map=[],trips=[],raf=0;
+const rad=Math.PI/180;
+function km(a,b){const s=Math.sin((b[0]-a[0])*rad/2)**2+Math.cos(a[0]*rad)*Math.cos(b[0]*rad)*Math.sin((b[1]-a[1])*rad/2)**2;return 12742*Math.asin(Math.min(1,Math.sqrt(s)))}
+function ll(v){if(v&&v.latLng!==undefined)v=v.latLng;if(typeof v!=='string')return null;const m=v.match(/-?\d+(\.\d+)?/g);return m&&m.length>1?[+m[0],+m[1]]:null}
+function parse(j){
+ const out=[],add=(p,t)=>{t=new Date(t).getTime();if(p&&isFinite(t)&&Math.abs(p[0])<=90&&Math.abs(p[1])<=180)out.push([p[0],p[1],t])};
+ for(const s of (Array.isArray(j)?j:j.semanticSegments||[])){
+  for(const q of s.timelinePath||[])add(ll(q.point),q.time||new Date(s.startTime).getTime()+60000*(q.durationMinutesOffsetFromStartTime||0));
+  if(s.visit){const p=ll(s.visit.topCandidate&&s.visit.topCandidate.placeLocation);add(p,s.startTime);add(p,s.endTime)}
+  if(s.activity){add(ll(s.activity.start),s.startTime);add(ll(s.activity.end),s.endTime)}
+ }
+ for(const l of j.locations||[])add([l.latitudeE7/1e7,l.longitudeE7/1e7],l.timestamp||+l.timestampMs);
+ return out.sort((a,b)=>a[2]-b[2]);
+}
+// Most-stayed places (about 1 km cells), weighted by time: home first, then work
+function places(p){const c={};for(let i=1;i<p.length;i++){const a=p[i-1];if(km(a,p[i])>1)continue;const k=a[0].toFixed(2)+','+a[1].toFixed(2);c[k]=(c[k]||0)+Math.min(p[i][2]-a[2],864e5)}
+ return Object.entries(c).sort((a,b)=>b[1]-a[1]).map(e=>e[0].split(',').map(Number))}
+function build(){
+ stop();trips=[];$('play').disabled=$('rec').disabled=true;if(!raw)return;
+ const year=+$('year').value,R=Math.max(2,+$('hide').value||5);
+ const pts=raw.filter(p=>new Date(p[2]).getFullYear()===year);
+ const top=places(pts);if(!top.length){$('msg').textContent='Not enough data for '+year+'.';return}
+ const home=top[0],work=top.find(q=>km(q,home)>1);
+ // Shift each hidden circle off-centre so the gap does not point at the real place
+ const zones=[home,work].filter(Boolean).map(z=>[z[0]+(Math.random()-.5)*R/111,z[1]+(Math.random()-.5)*R/111]);
+ const hidden=p=>zones.some(z=>km(p,z)<R);
+ let cur=null;const end=()=>{if(cur&&cur.d>1){cur.line=cur.all.filter(p=>!hidden(p));if(cur.line.length>1)trips.push(cur)}cur=null};
+ let prev=null;
+ for(const p of pts){
+  if(prev){const h=(p[2]-prev[2])/36e5,d=km(prev,p);if(d>5&&d/Math.max(h,.02)>1100)continue}
+  if(km(p,home)>50){if(!cur){cur={all:prev?[prev]:[],d:0,t:p[2]}}}
+  if(cur){const l=cur.all[cur.all.length-1];if(l)cur.d+=km(l,p);cur.all.push(p);if(km(p,home)<=50)end()}
+  prev=p;
+ }
+ end();
+ if(!trips.length){$('msg').textContent='No trips more than 50 km from home in '+year+'.';return}
+ trips.forEach((t,i)=>t.col=`hsl(${(i*137.5)%360} 90% 62%)`);
+ $('msg').textContent=trips.length+' trips, '+Math.round(total())+' km. Check these:\n'+trips.map((t,i)=>(i+1)+'. '+new Date(t.t).toLocaleDateString('en-IN',{day:'numeric',month:'short'})+': '+Math.round(t.d)+' km').join('\n');
+ $('play').disabled=$('rec').disabled=false;draw(1);
+}
+const total=()=>trips.reduce((s,t)=>s+t.d,0);
+const mx=p=>p[1]*rad,my=p=>Math.log(Math.tan(Math.PI/4+Math.max(-85,Math.min(85,p[0]))*rad/2));
+function box(a){let x0=1e9,x1=-1e9,y0=1e9,y1=-1e9;for(const p of a){const x=mx(p),y=my(p);x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y)}
+ return{x:(x0+x1)/2,y:(y0+y1)/2,s:Math.min(W*.75/Math.max(x1-x0,.01),H*.55/Math.max(y1-y0,.01))}}
+const mix=(a,b,k)=>({x:a.x+(b.x-a.x)*k,y:a.y+(b.y-a.y)*k,s:a.s*Math.pow(b.s/a.s,k)});
+function draw(f){
+ const all=box(trips.flatMap(t=>t.line)),n=trips.length,run=.88,u=Math.min(f/run,1)*n,i=Math.min(n-1,Math.floor(u)),k=f>=run?1:u-i;
+ let cam=box(trips[i].line);
+ if(f>=run)cam=mix(cam,all,Math.min(1,(f-run)/.06));else if(k<.25&&i)cam=mix(box(trips[i-1].line),cam,k*4);
+ const X=p=>W/2+(mx(p)-cam.x)*cam.s,Y=p=>H/2-(my(p)-cam.y)*cam.s;
+ g.fillStyle='#0b1020';g.fillRect(0,0,W,H);
+ g.fillStyle='#1d2842';g.strokeStyle='#4a5a85';g.lineWidth=2;g.lineJoin=g.lineCap='round';
+ for(const ring of map){g.beginPath();ring.forEach((c,j)=>g[j?'lineTo':'moveTo'](X([c[1],c[0]]),Y([c[1],c[0]])));g.fill('evenodd');g.stroke()}
+ let done=0;
+ trips.forEach((t,j)=>{if(j>i)return;const part=j<i?1:k,m=Math.max(1,Math.ceil(part*t.line.length));done+=t.d*part;
+  g.strokeStyle=g.fillStyle=t.col;g.lineWidth=9;g.shadowColor=t.col;g.shadowBlur=18;g.beginPath();
+  for(let q=0;q<m;q++){const p=t.line[q],gap=q&&km(t.line[q-1],p)>300&&p[2]-t.line[q-1][2]<36e5;g[q&&!gap?'lineTo':'moveTo'](X(p),Y(p))}g.stroke();
+  if(j===i&&f<run){const p=t.line[m-1];g.beginPath();g.arc(X(p),Y(p),16,0,7);g.fill()}g.shadowBlur=0});
+ g.textAlign='center';g.fillStyle='#fff';g.font='bold 54px sans-serif';g.fillText('My '+$('year').value+' travels',W/2,150);
+ g.font='bold 130px sans-serif';g.fillText(Math.round(done).toLocaleString('en-IN')+' km',W/2,1700);
+ g.font='44px sans-serif';g.fillStyle=trips[i].col;g.fillText(f<run?'Trip '+(i+1)+' of '+n:n+' trips',W/2,1780);
+ if(map.length){g.font='24px sans-serif';g.fillStyle='#8b96b5';g.fillText('Map: Natural Earth',W/2,1890)}
+}
+function stop(){cancelAnimationFrame(raf)}
+function play(after){stop();const s=performance.now();(function step(now){const f=Math.max(0,Math.min(1,(now-s)/DUR));draw(f);if(f<1)raf=requestAnimationFrame(step);else after&&after()})(s)}
+function loadMap(j){map=[];for(const f of j.features||[]){const q=f.geometry;if(!q)continue;const P=q.type==='Polygon'?[q.coordinates]:q.type==='MultiPolygon'?q.coordinates:[];for(const poly of P)map.push(poly[0])}if(trips.length)draw(1)}
+const read=async(input,fn)=>{const file=input.files[0];if(!file)return;$('msg').textContent='Reading...';try{fn(JSON.parse(await file.text()))}catch(e){$('msg').textContent='Could not read that file.'}};
+$('tl').onchange=e=>read(e.target,j=>{raw=parse(j);build()});
+$('mapf').onchange=e=>read(e.target,j=>{loadMap(j);if(!trips.length)$('msg').textContent='Map loaded.'});
+$('year').onchange=$('hide').onchange=build;
+$('play').onclick=()=>play();
+$('rec').onclick=()=>{
+ const type=['video/mp4;codecs=avc1','video/mp4','video/webm;codecs=vp9','video/webm'].find(t=>window.MediaRecorder&&MediaRecorder.isTypeSupported(t));
+ if(!type){$('msg').textContent='Video recording is not supported here. Use Preview with your phone screen recorder.';return}
+ draw(0);const chunks=[],r=new MediaRecorder($('c').captureStream(30),{mimeType:type,videoBitsPerSecond:8e6});
+ const lock=v=>['tl','play','rec','year','hide'].forEach(i=>$(i).disabled=v);lock(true);
+ r.ondataavailable=e=>chunks.push(e.data);
+ r.onstop=()=>{lock(false);const ext=type.includes('mp4')?'mp4':'webm',blob=new Blob(chunks,{type:type.split(';')[0]}),name='travel-reel-'+Date.now()+'.'+ext;
+  if(window.Android){const fr=new FileReader();fr.onload=()=>{const d=fr.result.split(',').pop(),ok=Android.begin(name,blob.type);if(ok){for(let i=0;i<d.length;i+=524288)Android.chunk(d.slice(i,i+524288));Android.end()}alert(ok?'Saved to Downloads: '+name:'Could not save')};fr.readAsDataURL(blob)}
+  else{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click()}};
+ r.start(1000);play(()=>setTimeout(()=>r.stop(),300));
+};
+if(window.Android){const m=Android.map();if(m)loadMap(JSON.parse(m))}
+</script></body></html>
